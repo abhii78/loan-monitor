@@ -1,0 +1,4 @@
+loan_id,as_of,branch,days_overdue,balance_paise
+L001,2026-11-19,Delhi,30,19800000
+L002,2026-11-19,Noida,0,14000000
+L003,2026-11-19,Delhi,-1,300000
