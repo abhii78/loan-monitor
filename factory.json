@@ -1,0 +1,534 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "factory": {
+      "type": "string"
+    },
+    "storage": {
+      "type": "string"
+    },
+    "sqlServer": {
+      "type": "string"
+    },
+    "database": {
+      "type": "string"
+    },
+    "container": {
+      "type": "string",
+      "defaultValue": "snapshots"
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.DataFactory/factories/linkedservices",
+      "apiVersion": "2018-06-01",
+      "name": "[concat(parameters('factory'),'/Blob')]",
+      "dependsOn": [],
+      "properties": {
+        "type": "AzureBlobStorage",
+        "typeProperties": {
+          "serviceEndpoint": "[concat('https://',parameters('storage'),'.blob.core.windows.net/')]",
+          "accountKind": "StorageV2"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.DataFactory/factories/linkedservices",
+      "apiVersion": "2018-06-01",
+      "name": "[concat(parameters('factory'),'/Warehouse')]",
+      "dependsOn": [],
+      "properties": {
+        "type": "AzureSqlDatabase",
+        "version": "2.0",
+        "typeProperties": {
+          "server": "[parameters('sqlServer')]",
+          "database": "[parameters('database')]",
+          "authenticationType": "SystemAssignedManagedIdentity",
+          "encrypt": "mandatory",
+          "trustServerCertificate": false
+        }
+      }
+    },
+    {
+      "type": "Microsoft.DataFactory/factories/datasets",
+      "apiVersion": "2018-06-01",
+      "name": "[concat(parameters('factory'),'/Inbox')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.DataFactory/factories/linkedservices',parameters('factory'),'Blob')]"
+      ],
+      "properties": {
+        "type": "Binary",
+        "linkedServiceName": {
+          "referenceName": "Blob",
+          "type": "LinkedServiceReference"
+        },
+        "typeProperties": {
+          "location": {
+            "type": "AzureBlobStorageLocation",
+            "container": "[parameters('container')]",
+            "folderPath": "incoming"
+          }
+        }
+      }
+    },
+    {
+      "type": "Microsoft.DataFactory/factories/datasets",
+      "apiVersion": "2018-06-01",
+      "name": "[concat(parameters('factory'),'/SnapshotCsv')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.DataFactory/factories/linkedservices',parameters('factory'),'Blob')]"
+      ],
+      "properties": {
+        "type": "DelimitedText",
+        "linkedServiceName": {
+          "referenceName": "Blob",
+          "type": "LinkedServiceReference"
+        },
+        "parameters": {
+          "file": {
+            "type": "String"
+          }
+        },
+        "typeProperties": {
+          "location": {
+            "type": "AzureBlobStorageLocation",
+            "container": "[parameters('container')]",
+            "folderPath": "incoming",
+            "fileName": {
+              "value": "@dataset().file",
+              "type": "Expression"
+            }
+          },
+          "firstRowAsHeader": true,
+          "columnDelimiter": ",",
+          "quoteChar": "\"",
+          "escapeChar": "\\"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.DataFactory/factories/datasets",
+      "apiVersion": "2018-06-01",
+      "name": "[concat(parameters('factory'),'/Stage')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.DataFactory/factories/linkedservices',parameters('factory'),'Warehouse')]"
+      ],
+      "properties": {
+        "type": "AzureSqlTable",
+        "linkedServiceName": {
+          "referenceName": "Warehouse",
+          "type": "LinkedServiceReference"
+        },
+        "typeProperties": {
+          "schema": "loan",
+          "table": "Stage"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.DataFactory/factories/pipelines",
+      "apiVersion": "2018-06-01",
+      "name": "[concat(parameters('factory'),'/LoadSnapshot')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.DataFactory/factories/datasets',parameters('factory'),'SnapshotCsv')]",
+        "[resourceId('Microsoft.DataFactory/factories/datasets',parameters('factory'),'Stage')]"
+      ],
+      "properties": {
+        "concurrency": 1,
+        "parameters": {
+          "file": {
+            "type": "String"
+          }
+        },
+        "activities": [
+          {
+            "name": "OpenBatch",
+            "type": "Lookup",
+            "dependsOn": [],
+            "typeProperties": {
+              "dataset": {
+                "referenceName": "Stage",
+                "type": "DatasetReference",
+                "parameters": {}
+              },
+              "source": {
+                "type": "AzureSqlSource",
+                "sqlReaderStoredProcedureName": "loan.OpenBatch",
+                "storedProcedureParameters": {
+                  "run_id": {
+                    "type": "Guid",
+                    "value": {
+                      "value": "@pipeline().RunId",
+                      "type": "Expression"
+                    }
+                  },
+                  "file_name": {
+                    "type": "String",
+                    "value": {
+                      "value": "@pipeline().parameters.file",
+                      "type": "Expression"
+                    }
+                  }
+                }
+              },
+              "firstRowOnly": true
+            }
+          },
+          {
+            "name": "NewFile",
+            "type": "IfCondition",
+            "dependsOn": [
+              {
+                "activity": "OpenBatch",
+                "dependencyConditions": [
+                  "Succeeded"
+                ]
+              }
+            ],
+            "typeProperties": {
+              "expression": {
+                "value": "@equals(int(activity('OpenBatch').output.firstRow.should_load),1)",
+                "type": "Expression"
+              },
+              "ifTrueActivities": [
+                {
+                  "name": "CopyCsv",
+                  "type": "Copy",
+                  "dependsOn": [],
+                  "typeProperties": {
+                    "source": {
+                      "type": "DelimitedTextSource",
+                      "storeSettings": {
+                        "type": "AzureBlobStorageReadSettings",
+                        "recursive": false
+                      },
+                      "formatSettings": {
+                        "type": "DelimitedTextReadSettings"
+                      },
+                      "additionalColumns": [
+                        {
+                          "name": "run_id",
+                          "value": {
+                            "value": "@pipeline().RunId",
+                            "type": "Expression"
+                          }
+                        }
+                      ]
+                    },
+                    "sink": {
+                      "type": "AzureSqlSink",
+                      "writeBehavior": "insert"
+                    },
+                    "translator": {
+                      "type": "TabularTranslator",
+                      "mappings": [
+                        {
+                          "source": {
+                            "name": "loan_id"
+                          },
+                          "sink": {
+                            "name": "loan_id"
+                          }
+                        },
+                        {
+                          "source": {
+                            "name": "as_of"
+                          },
+                          "sink": {
+                            "name": "as_of"
+                          }
+                        },
+                        {
+                          "source": {
+                            "name": "branch"
+                          },
+                          "sink": {
+                            "name": "branch"
+                          }
+                        },
+                        {
+                          "source": {
+                            "name": "days_overdue"
+                          },
+                          "sink": {
+                            "name": "days_overdue"
+                          }
+                        },
+                        {
+                          "source": {
+                            "name": "balance_paise"
+                          },
+                          "sink": {
+                            "name": "balance_paise"
+                          }
+                        },
+                        {
+                          "source": {
+                            "name": "run_id"
+                          },
+                          "sink": {
+                            "name": "run_id"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "inputs": [
+                    {
+                      "referenceName": "SnapshotCsv",
+                      "type": "DatasetReference",
+                      "parameters": {
+                        "file": {
+                          "value": "@pipeline().parameters.file",
+                          "type": "Expression"
+                        }
+                      }
+                    }
+                  ],
+                  "outputs": [
+                    {
+                      "referenceName": "Stage",
+                      "type": "DatasetReference",
+                      "parameters": {}
+                    }
+                  ]
+                },
+                {
+                  "name": "ApplyBatch",
+                  "type": "SqlServerStoredProcedure",
+                  "dependsOn": [
+                    {
+                      "activity": "CopyCsv",
+                      "dependencyConditions": [
+                        "Succeeded"
+                      ]
+                    }
+                  ],
+                  "typeProperties": {
+                    "storedProcedureName": "loan.ApplyBatch",
+                    "storedProcedureParameters": {
+                      "run_id": {
+                        "type": "Guid",
+                        "value": {
+                          "value": "@pipeline().RunId",
+                          "type": "Expression"
+                        }
+                      }
+                    }
+                  },
+                  "linkedServiceName": {
+                    "referenceName": "Warehouse",
+                    "type": "LinkedServiceReference"
+                  }
+                },
+                {
+                  "name": "LogCopyCsv",
+                  "type": "SqlServerStoredProcedure",
+                  "dependsOn": [
+                    {
+                      "activity": "CopyCsv",
+                      "dependencyConditions": [
+                        "Failed"
+                      ]
+                    }
+                  ],
+                  "typeProperties": {
+                    "storedProcedureName": "loan.FailBatch",
+                    "storedProcedureParameters": {
+                      "run_id": {
+                        "type": "Guid",
+                        "value": {
+                          "value": "@pipeline().RunId",
+                          "type": "Expression"
+                        }
+                      },
+                      "detail": {
+                        "type": "String",
+                        "value": {
+                          "value": "@activity('CopyCsv').error.message",
+                          "type": "Expression"
+                        }
+                      }
+                    }
+                  },
+                  "linkedServiceName": {
+                    "referenceName": "Warehouse",
+                    "type": "LinkedServiceReference"
+                  }
+                },
+                {
+                  "name": "FailCopyCsv",
+                  "type": "Fail",
+                  "dependsOn": [
+                    {
+                      "activity": "LogCopyCsv",
+                      "dependencyConditions": [
+                        "Succeeded"
+                      ]
+                    }
+                  ],
+                  "typeProperties": {
+                    "message": {
+                      "value": "@activity('CopyCsv').error.message",
+                      "type": "Expression"
+                    },
+                    "errorCode": "CopyCsv"
+                  }
+                },
+                {
+                  "name": "LogApplyBatch",
+                  "type": "SqlServerStoredProcedure",
+                  "dependsOn": [
+                    {
+                      "activity": "ApplyBatch",
+                      "dependencyConditions": [
+                        "Failed"
+                      ]
+                    }
+                  ],
+                  "typeProperties": {
+                    "storedProcedureName": "loan.FailBatch",
+                    "storedProcedureParameters": {
+                      "run_id": {
+                        "type": "Guid",
+                        "value": {
+                          "value": "@pipeline().RunId",
+                          "type": "Expression"
+                        }
+                      },
+                      "detail": {
+                        "type": "String",
+                        "value": {
+                          "value": "@activity('ApplyBatch').error.message",
+                          "type": "Expression"
+                        }
+                      }
+                    }
+                  },
+                  "linkedServiceName": {
+                    "referenceName": "Warehouse",
+                    "type": "LinkedServiceReference"
+                  }
+                },
+                {
+                  "name": "FailApplyBatch",
+                  "type": "Fail",
+                  "dependsOn": [
+                    {
+                      "activity": "LogApplyBatch",
+                      "dependencyConditions": [
+                        "Succeeded"
+                      ]
+                    }
+                  ],
+                  "typeProperties": {
+                    "message": {
+                      "value": "@activity('ApplyBatch').error.message",
+                      "type": "Expression"
+                    },
+                    "errorCode": "ApplyBatch"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.DataFactory/factories/pipelines",
+      "apiVersion": "2018-06-01",
+      "name": "[concat(parameters('factory'),'/ScanInbox')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.DataFactory/factories/datasets',parameters('factory'),'Inbox')]",
+        "[resourceId('Microsoft.DataFactory/factories/pipelines',parameters('factory'),'LoadSnapshot')]"
+      ],
+      "properties": {
+        "concurrency": 1,
+        "activities": [
+          {
+            "name": "List",
+            "type": "GetMetadata",
+            "dependsOn": [],
+            "typeProperties": {
+              "dataset": {
+                "referenceName": "Inbox",
+                "type": "DatasetReference",
+                "parameters": {}
+              },
+              "fieldList": [
+                "childItems"
+              ],
+              "storeSettings": {
+                "type": "AzureBlobStorageReadSettings",
+                "recursive": false
+              }
+            }
+          },
+          {
+            "name": "CsvFiles",
+            "type": "Filter",
+            "dependsOn": [
+              {
+                "activity": "List",
+                "dependencyConditions": [
+                  "Succeeded"
+                ]
+              }
+            ],
+            "typeProperties": {
+              "items": {
+                "value": "@activity('List').output.childItems",
+                "type": "Expression"
+              },
+              "condition": {
+                "value": "@and(equals(item().type,'File'),endsWith(toLower(item().name),'.csv'))",
+                "type": "Expression"
+              }
+            }
+          },
+          {
+            "name": "LoadFiles",
+            "type": "ForEach",
+            "dependsOn": [
+              {
+                "activity": "CsvFiles",
+                "dependencyConditions": [
+                  "Succeeded"
+                ]
+              }
+            ],
+            "typeProperties": {
+              "isSequential": true,
+              "items": {
+                "value": "@activity('CsvFiles').output.value",
+                "type": "Expression"
+              },
+              "activities": [
+                {
+                  "name": "LoadOne",
+                  "type": "ExecutePipeline",
+                  "dependsOn": [],
+                  "typeProperties": {
+                    "pipeline": {
+                      "type": "PipelineReference",
+                      "referenceName": "LoadSnapshot"
+                    },
+                    "waitOnCompletion": true,
+                    "parameters": {
+                      "file": {
+                        "value": "@item().name",
+                        "type": "Expression"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
